@@ -49,6 +49,15 @@ jobs:
         run: python3 "$KIT/apply_patch.py" photon-src
       - name: Integrate locally-imported DepthPro2 models
         run: python3 "$KIT/apply_depthpro2.py" photon-src
+      - name: Resolve duplicate full-resolution policy from the OP13 base overlay
+        shell: bash
+        run: |
+          installed="photon-src/app/src/main/java/com/hinnka/mycamera/camera/Op13FullResPolicy.kt"
+          expected="$KIT/overlay/camera/Op13FullResPolicy.kt"
+          if [ -f "$installed" ]; then
+            cmp "$expected" "$installed" || { echo "Unexpected existing policy source: refusing to overwrite"; exit 1; }
+            rm "$installed"
+          fi
       - name: Integrate full-resolution streams into Photon Photo pipeline
         run: python3 "$KIT/apply_integrated_photo.py" photon-src
       - name: Add JPEG-only fallback with Photon gallery import
