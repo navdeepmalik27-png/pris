@@ -1,0 +1,87 @@
+name: Build Prism v1 from ZIP
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - Prism-v1-GitHub-ready.zip
+      - .github/workflows/build.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GRADLE_OPTS: -Dorg.gradle.daemon=false
+      UPSTREAM_COMMIT: b844bc491f1790c72328e1a8e5b2349f8978f0ea
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract Prism source overlay
+        shell: bash
+        run: |
+          test -f Prism-v1-GitHub-ready.zip
+          unzip -tq Prism-v1-GitHub-ready.zip
+          mkdir -p prism-source
+          unzip -q Prism-v1-GitHub-ready.zip -d prism-source
+          test -f prism-source/scripts/prepare.py
+          test -f prism-source/overlay/PrismTileService.kt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Fetch pinned upstream and its API submodule
+        run: |
+          git clone https://github.com/RikkaApps/Shizuku.git upstream
+          git -C upstream checkout --detach "$UPSTREAM_COMMIT"
+          git -C upstream -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --recursive
+          python3 prism-source/scripts/prepare.py upstream
+      - name: Set up Android SDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --channel=3 'platforms;android-36' 'build-tools;36.0.0' 'ndk;29.0.13113456' 'cmake;3.31.0'
+          echo 'android.sdk.channel=3' >> upstream/gradle.properties
+      - name: Configure signing (optional stable private key)
+        working-directory: upstream
+        env:
+          KEYSTORE: ${{ secrets.PRISM_KEYSTORE_BASE64 }}
+          STOREPASS: ${{ secrets.PRISM_KEYSTORE_PASSWORD }}
+          KEYALIAS: ${{ secrets.PRISM_KEY_ALIAS }}
+          KEYPASS: ${{ secrets.PRISM_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            test -n "$STOREPASS" && test -n "$KEYALIAS" && test -n "$KEYPASS"
+            printf '%s' "$KEYSTORE" | base64 -d > key.jks
+            printf 'KEYSTORE_FILE=../key.jks\nKEYSTORE_PASSWORD=%s\nKEYSTORE_ALIAS=%s\nKEYSTORE_ALIAS_PASSWORD=%s\n' "$STOREPASS" "$KEYALIAS" "$KEYPASS" > signing.properties
+          else
+            keytool -genkeypair -keystore key.jks -storetype JKS -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Prism Test,O=Local,C=US' -noprompt
+            printf 'KEYSTORE_FILE=../key.jks\nKEYSTORE_PASSWORD=android\nKEYSTORE_ALIAS=androiddebugkey\nKEYSTORE_ALIAS_PASSWORD=android\n' > signing.properties
+            echo '::warning::No private signing secrets configured. APK uses an ephemeral test certificate; not suitable for long-term installation.'
+          fi
+          test -s key.jks
+          test -s signing.properties
+      - name: Build release (no build scans)
+        working-directory: upstream
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --no-scan :manager:assembleRelease
+      - name: Inspect APK identity and verify signature
+        run: |
+          mkdir -p dist
+          APK=$(find upstream/manager/build/outputs/apk/release -name '*.apk' -print -quit)
+          test -n "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" > dist/apk-badging.txt
+          grep -F "package: name='io.prism.localadb'" dist/apk-badging.txt
+          if grep -q '^launchable-activity:' dist/apk-badging.txt; then echo 'Unexpected launcher activity'; exit 1; fi
+          cp "$APK" dist/Prism-v1.apk
+          sha256sum dist/Prism-v1.apk > dist/SHA256SUMS.txt
+      - name: Upload APK and validation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-v1-APK
+          path: dist/
+          if-no-files-found: error
